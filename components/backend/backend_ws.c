@@ -10,9 +10,16 @@
 #include "esp_system.h"
 #include "network.h"
 
+#ifndef BACKEND_USE_TLS
+#define BACKEND_USE_TLS 0
+#endif
+
+#if BACKEND_USE_TLS
+#include "esp_transport_ssl.h"
+#endif
+
 #define BACKEND_TAG "BACKEND_WS"
-#define BACKEND_HOST "78.12.192.184"
-#define BACKEND_PORT 3000
+
 #define BACKEND_CONNECT_TIMEOUT_MS 10000
 #define BACKEND_POLL_TIMEOUT_MS 50
 #define BACKEND_READ_TIMEOUT_MS 5000
@@ -114,11 +121,19 @@ esp_err_t backend_ws_connect(backend_ws_t* client, const char* host, int port, c
     }
 
     backend_ws_close(client);
-    
+
+#if BACKEND_USE_TLS
+    client->transport = esp_transport_ssl_init();
+    if (client->transport == NULL) {
+        return ESP_FAIL;
+    }
+    esp_transport_ssl_crt_bundle_attach(client->transport, esp_crt_bundle_attach);
+#else
     client->transport = esp_transport_tcp_init();
     if (client->transport == NULL) {
         return ESP_FAIL;
     }
+#endif
 
     client->ws = esp_transport_ws_init(client->transport);
     if (client->ws == NULL) {
@@ -135,8 +150,15 @@ esp_err_t backend_ws_connect(backend_ws_t* client, const char* host, int port, c
     };
     esp_transport_ws_set_config(client->ws, &ws_config);
 
+#if BACKEND_USE_TLS
+    const char* origin_scheme = "https";
+#else
+    const char* origin_scheme = "http";
+#endif
+
     char headers[192];
-    snprintf(headers, sizeof(headers), "key: %s\r\nOrigin: http://%s\r\n", device_key, host);
+    snprintf(headers, sizeof(headers), "key: %s\r\nOrigin: %s://%s\r\n",
+             device_key, origin_scheme, host);
     esp_transport_ws_set_headers(client->ws, headers);
     esp_transport_ws_set_user_agent(client->ws, "Alarma/1.0.0");
 

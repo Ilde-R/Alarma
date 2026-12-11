@@ -20,8 +20,13 @@
 #define BACKEND_TASK_PRIORITY 2
 #define BACKEND_LOOP_DELAY_MS 50
 
-#define SERVER_HOST "78.13.219.157"
-#define SERVER_PORT 3000
+#ifndef BACKEND_HOST
+#define BACKEND_HOST "api.biogestion.nhowt.com"
+#endif
+
+#ifndef BACKEND_PORT
+#define BACKEND_PORT 443
+#endif
 
 static backend_ws_t s_ws;
 static backend_config_t s_config;
@@ -56,7 +61,7 @@ static void backend_task(void* arg) {
         }
 
         if (!backend_ws_is_connected(&s_ws)) {
-            if (backend_ws_connect(&s_ws, SERVER_HOST, SERVER_PORT, s_device_key) != ESP_OK) {
+            if (backend_ws_connect(&s_ws, BACKEND_HOST, BACKEND_PORT, s_device_key) != ESP_OK) {
                 ESP_LOGW(BACKEND_TAG, "Fallo de conexion WS. Reintento en %lu ms", s_ws_reconnect_ms);
                 vTaskDelay(pdMS_TO_TICKS(s_ws_reconnect_ms));
                 

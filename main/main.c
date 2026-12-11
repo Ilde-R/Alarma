@@ -25,6 +25,7 @@ void app_main(void) {
         provision_start();
     } else {
         backend_init();
+        // sensor_set_threshold(0.01f); -> Temporal para forzar el thershol de prueba;
         backend_start();
     }
 
