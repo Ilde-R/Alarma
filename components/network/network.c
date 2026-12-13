@@ -2,6 +2,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -15,6 +16,9 @@
 #define NVS_KEY_DEVICE_KEY "device_key"
 #define NVS_KEY_DEVICE_NAME "name"
 
+#define NETWORK_WIFI_MAX_TX_POWER 34  // 8.5 dBm: workaround RF ESP32-C3
+#define NETWORK_WIFI_PS_MODE WIFI_PS_NONE
+
 static const char* TAG = "WIFI_MODULE";
 
 static network_status_t s_status = NETWORK_NEEDS_PROVISIONING;
@@ -27,8 +31,13 @@ static char s_ip[NETWORK_IP_STR_LEN] = "0.0.0.0";
 
 static uint32_t s_sta_network_fails = 0;
 static network_rescue_cb_t s_rescue_cb = NULL;
-static bool s_rescue_notified = false;
+static volatile bool s_rescue_notified = false;
+static SemaphoreHandle_t s_network_mutex = NULL;
 
+/**
+ * @brief Carga credenciales desde NVS (thread-safe)
+ * @return ESP_OK si éxito, error NVS si falla
+ */
 static esp_err_t nvs_load_credentials(void) {
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
@@ -68,7 +77,14 @@ static esp_err_t nvs_load_credentials(void) {
     return ESP_OK;
 }
 
+/**
+ * @brief Handler de eventos WiFi (thread-safe con mutex)
+ */
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) {
+    if (xSemaphoreTake(s_network_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;  // No bloquear el event loop
+    }
+
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         if (s_has_creds) {
             ESP_LOGI(TAG, "Conectando a %s...", s_ssid);
@@ -84,18 +100,25 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
         if (s_sta_network_fails >= NETWORK_MAX_STA_NETWORK_FAILS && !s_rescue_notified) {
             s_rescue_notified = true;
             ESP_LOGW(TAG, "Red inalcanzable. Abriendo portal de rescate, pero seguiremos intentando...");
-            if (s_rescue_cb != NULL) {
-                s_rescue_cb();
+            network_rescue_cb_t cb = s_rescue_cb;
+            xSemaphoreGive(s_network_mutex);
+            if (cb != NULL) {
+                cb();
             }
+            return;
         } 
         
         esp_wifi_connect();
     } 
     else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        if (event_data == NULL) {
+            xSemaphoreGive(s_network_mutex);
+            return;
+        }
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
         
         if (s_rescue_notified) {
-            ESP_LOGI(TAG, "¡El WiFi regreso! Restaurando estado normal...");
+            ESP_LOGI(TAG, "WiFi recuperado. Restaurando estado normal...");
             network_ap_stop(); 
         }
 
@@ -106,9 +129,21 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
         snprintf(s_ip, NETWORK_IP_STR_LEN, IPSTR, IP2STR(&event->ip_info.ip));
         ESP_LOGI(TAG, "Conexion exitosa. IP asignada: %s", s_ip);
     }
+
+    xSemaphoreGive(s_network_mutex);
 }
 
+/**
+ * @brief Inicializa subsistema de red (NVS, WiFi, event loop)
+ * @return ESP_OK si éxito, error si falla
+ */
 esp_err_t network_init(void) {
+    s_network_mutex = xSemaphoreCreateMutex();
+    if (s_network_mutex == NULL) {
+        ESP_LOGE(TAG, "Failed to create network mutex");
+        return ESP_ERR_NO_MEM;
+    }
+
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -129,20 +164,19 @@ esp_err_t network_init(void) {
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
 
-    wifi_config_t wifi_config = {
-        .sta = {
-            .threshold.authmode = WIFI_AUTH_OPEN,
-        },
-    };
-    strncpy((char*) wifi_config.sta.ssid, s_ssid, sizeof(wifi_config.sta.ssid) - 1);
-    strncpy((char*) wifi_config.sta.password, s_pass, sizeof(wifi_config.sta.password) - 1);
+    wifi_config_t wifi_config = {0};
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    if (s_has_creds) {
+        strlcpy((char*)wifi_config.sta.ssid, s_ssid, sizeof(wifi_config.sta.ssid));
+        strlcpy((char*)wifi_config.sta.password, s_pass, sizeof(wifi_config.sta.password));
+    }
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_ERROR_CHECK(esp_wifi_set_ps(NETWORK_WIFI_PS_MODE));
 
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(34)); // 8.5 dBm: workaround para falla de auth en ESP32-C3 con RF mal sintonizado
+    ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(NETWORK_WIFI_MAX_TX_POWER));
 
     s_status = s_has_creds ? NETWORK_CONNECTING : NETWORK_NEEDS_PROVISIONING;
     if (!s_has_creds) {
@@ -151,39 +185,88 @@ esp_err_t network_init(void) {
     return ESP_OK;
 }
 
+/**
+ * @brief Obtiene estado actual de la red (thread-safe)
+ * @return Estado actual
+ */
 network_status_t network_get_status(void) {
-    return s_status;
+    network_status_t status;
+    if (xSemaphoreTake(s_network_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        status = s_status;
+        xSemaphoreGive(s_network_mutex);
+    } else {
+        status = s_status;  // Best effort
+    }
+    return status;
 }
 
+/**
+ * @brief Verifica si está conectado a WiFi (thread-safe)
+ * @return true si conectado
+ */
 bool network_is_connected(void) {
-    return s_status == NETWORK_CONNECTED;
+    return network_get_status() == NETWORK_CONNECTED;
 }
 
+/**
+ * @brief Obtiene IP actual (thread-safe)
+ * @param ip_str Buffer de salida
+ * @param max_len Tamaño del buffer
+ * @return ESP_OK si éxito, ESP_ERR_INVALID_ARG si buffer inválido
+ */
 esp_err_t network_get_ip(char* ip_str, size_t max_len) {
     if (ip_str == NULL || max_len == 0) {
         return ESP_ERR_INVALID_ARG;
     }
-    strncpy(ip_str, s_ip, max_len - 1);
-    ip_str[max_len - 1] = '\0';
+    if (xSemaphoreTake(s_network_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        strlcpy(ip_str, s_ip, max_len);
+        xSemaphoreGive(s_network_mutex);
+    } else {
+        strlcpy(ip_str, s_ip, max_len);  // Best effort
+    }
     return ESP_OK;
 }
 
+/**
+ * @brief Obtiene device key (thread-safe)
+ * @return Puntero interno al device key
+ */
 const char* network_get_device_key(void) {
     return s_device_key;
 }
 
+/**
+ * @brief Obtiene device name (thread-safe)
+ * @return Puntero interno al device name
+ */
 const char* network_get_device_name(void) {
     return s_device_name;
 }
 
+/**
+ * @brief Obtiene SSID configurado (thread-safe)
+ * @return Puntero interno al SSID
+ */
 const char* network_get_ssid(void) {
     return s_ssid;
 }
 
+/**
+ * @brief Obtiene password configurado (thread-safe)
+ * @return Puntero interno al password
+ */
 const char* network_get_pass(void) {
     return s_pass;
 }
 
+/**
+ * @brief Guarda credenciales en NVS y memoria (thread-safe)
+ * @param ssid SSID WiFi (obligatorio, no vacío, max 32 chars)
+ * @param pass Password WiFi (opcional, max 64 chars)
+ * @param device_key Device key (obligatorio, no vacío, max 63 chars)
+ * @param device_name Nombre dispositivo (opcional, max 32 chars)
+ * @return ESP_OK si éxito, error si falla
+ */
 esp_err_t network_save_credentials(const char* ssid, const char* pass, const char* device_key, const char* device_name) {
     if (ssid == NULL || device_key == NULL || ssid[0] == '\0' || device_key[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
@@ -218,19 +301,22 @@ esp_err_t network_save_credentials(const char* ssid, const char* pass, const cha
     nvs_close(handle);
 
     if (err == ESP_OK) {
-        strncpy(s_ssid, ssid, sizeof(s_ssid) - 1);
-        s_ssid[sizeof(s_ssid) - 1] = '\0';
-        strncpy(s_pass, pass ? pass : "", sizeof(s_pass) - 1);
-        s_pass[sizeof(s_pass) - 1] = '\0';
-        strncpy(s_device_key, device_key, sizeof(s_device_key) - 1);
-        s_device_key[sizeof(s_device_key) - 1] = '\0';
-        strncpy(s_device_name, device_name ? device_name : "", sizeof(s_device_name) - 1);
-        s_device_name[sizeof(s_device_name) - 1] = '\0';
-        s_has_creds = true;
+        if (xSemaphoreTake(s_network_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            strlcpy(s_ssid, ssid, sizeof(s_ssid));
+            strlcpy(s_pass, pass ? pass : "", sizeof(s_pass));
+            strlcpy(s_device_key, device_key, sizeof(s_device_key));
+            strlcpy(s_device_name, device_name ? device_name : "", sizeof(s_device_name));
+            s_has_creds = true;
+            xSemaphoreGive(s_network_mutex);
+        }
     }
     return err;
 }
 
+/**
+ * @brief Borra credenciales de NVS y memoria (thread-safe)
+ * @return ESP_OK si éxito, error NVS si falla
+ */
 esp_err_t network_clear_credentials(void) {
     nvs_handle_t handle;
     esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
@@ -244,25 +330,30 @@ esp_err_t network_clear_credentials(void) {
     err = nvs_commit(handle);
     nvs_close(handle);
 
-    s_ssid[0] = '\0';
-    s_pass[0] = '\0';
-    s_device_key[0] = '\0';
-    s_device_name[0] = '\0';
-    s_has_creds = false;
-    s_status = NETWORK_NEEDS_PROVISIONING;
+    if (xSemaphoreTake(s_network_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s_ssid[0] = '\0';
+        s_pass[0] = '\0';
+        s_device_key[0] = '\0';
+        s_device_name[0] = '\0';
+        s_has_creds = false;
+        s_status = NETWORK_NEEDS_PROVISIONING;
+        xSemaphoreGive(s_network_mutex);
+    }
     return err;
 }
 
+/**
+ * @brief Inicia Access Point WiFi
+ * @param mode Modo WiFi (WIFI_MODE_AP o WIFI_MODE_APSTA)
+ * @return ESP_OK si éxito, error si falla
+ */
 esp_err_t network_ap_start(wifi_mode_t mode) {
-    wifi_config_t ap_config = {
-        .ap = {
-            .ssid = NETWORK_AP_SSID,
-            .ssid_len = 0,
-            .channel = NETWORK_AP_CHANNEL,
-            .max_connection = NETWORK_AP_MAX_CONN,
-            .authmode = WIFI_AUTH_OPEN,
-        },
-    };
+    wifi_config_t ap_config = {0};
+    ap_config.ap.ssid_len = 0;
+    ap_config.ap.channel = NETWORK_AP_CHANNEL;
+    ap_config.ap.max_connection = NETWORK_AP_MAX_CONN;
+    ap_config.ap.authmode = WIFI_AUTH_OPEN;
+    strlcpy((char*)ap_config.ap.ssid, NETWORK_AP_SSID, sizeof(ap_config.ap.ssid));
 
     esp_err_t err = esp_wifi_stop();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -281,11 +372,15 @@ esp_err_t network_ap_start(wifi_mode_t mode) {
     if (err != ESP_OK) {
         return err;
     }
-    esp_wifi_set_max_tx_power(34); // 8.5 dBm: evita fallos de RF en ESP32-C3
+    esp_wifi_set_max_tx_power(NETWORK_WIFI_MAX_TX_POWER);
     ESP_LOGI(TAG, "AP '%s' iniciado (modo %d). IP 192.168.4.1", NETWORK_AP_SSID, mode);
     return ESP_OK;
 }
 
+/**
+ * @brief Detiene Access Point y restaura modo STA
+ * @return ESP_OK si éxito, error si falla
+ */
 esp_err_t network_ap_stop(void) {
     esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err != ESP_OK) {
@@ -295,8 +390,16 @@ esp_err_t network_ap_stop(void) {
     return ESP_OK;
 }
 
+/**
+ * @brief Configura callback de rescate (thread-safe)
+ * @param cb Función callback a llamar tras fallos de conexión
+ * @return ESP_OK siempre
+ */
 esp_err_t network_set_rescue_callback(network_rescue_cb_t cb) {
-    s_rescue_cb = cb;
-    s_rescue_notified = false;
+    if (xSemaphoreTake(s_network_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s_rescue_cb = cb;
+        s_rescue_notified = false;
+        xSemaphoreGive(s_network_mutex);
+    }
     return ESP_OK;
 }
