@@ -20,14 +20,15 @@
 
 esp_err_t sensor_init(void);
 esp_err_t sensor_start(void);
+esp_err_t sensor_stop(void);
 
 float sensor_get_pressure(void);
 float sensor_get_threshold(void);
 
-void sensor_set_threshold(float psi);
+bool sensor_set_threshold(float psi);
 
 bool sensor_get_alert(void);
 
-void sensor_set_scale(float scale);
+bool sensor_set_scale(float scale);
 
 #endif 
