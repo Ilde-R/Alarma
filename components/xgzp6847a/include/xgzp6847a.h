@@ -25,8 +25,27 @@ typedef struct {
     xgzp6847a_config_t config;
 } xgzp6847a_t;
 
-esp_err_t xgzp6847a_init(xgzp6847a_t*sensor, const xgzp6847a_config_t*config);
-esp_err_t xgzp6847a_read(xgzp6847a_t*sensor, xgzp6847a_reading_t*reading);
+/**
+ * @brief Inicializa el driver del sensor XGZP6847A
+ * @param sensor Estructura del sensor a inicializar
+ * @param config Configuración del ADC y parámetros del sensor
+ * @return ESP_OK si éxito, error si falla
+ */
+esp_err_t xgzp6847a_init(xgzp6847a_t* sensor, const xgzp6847a_config_t* config);
 
+/**
+ * @brief Realiza una lectura promediada del sensor
+ * @param sensor Estructura del sensor inicializada
+ * @param reading Estructura de salida con presión, voltaje y raw ADC
+ * @return ESP_OK si éxito, error si falla
+ */
+esp_err_t xgzp6847a_read(xgzp6847a_t* sensor, xgzp6847a_reading_t* reading);
+
+/**
+ * @brief Libera recursos del sensor (ADC handle)
+ * @param sensor Estructura del sensor
+ * @return ESP_OK si éxito, error si falla
+ */
+esp_err_t xgzp6847a_deinit(xgzp6847a_t* sensor);
 
 #endif
