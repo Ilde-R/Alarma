@@ -188,29 +188,25 @@ static void backend_task(void* arg) {
                 
                 // Usar variable local para evitar warning de volatile
                 bool cred_invalid_local = false;
-                backend_protocol_handle_message(&s_ws, buffer, &config_copy, &cred_invalid_local);
+                bool config_changed = false;
+                backend_protocol_handle_message(&s_ws, buffer, &config_copy, &cred_invalid_local, &config_changed);
                 
-                // Si la config cambió, actualizar sensor
-                if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
-                    bool config_changed = (config_copy.threshold != s_config.threshold) || 
-                                          (config_copy.scale != s_config.scale) ||
-                                          (config_copy.interval_ms != s_config.interval_ms);
-                    if (config_changed) {
+                // Si la config cambió, actualizar estado compartido y sensor
+                if (config_changed) {
+                    if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
                         s_config = config_copy;
+                        xSemaphoreGive(s_backend_mutex);
                     }
-                    // Actualizar flag de credenciales inválidas si el protocolo lo marcó
-                    if (cred_invalid_local) {
-                        s_credentials_invalid = true;
-                    }
-                    xSemaphoreGive(s_backend_mutex);
-                    
-                    if (config_changed) {
-                        sensor_set_threshold(config_copy.threshold);
-                        sensor_set_scale(config_copy.scale);
-                    }
+                    sensor_set_threshold(config_copy.threshold);
+                    sensor_set_scale(config_copy.scale);
                 }
                 
+                // Actualizar flag de credenciales inválidas si el protocolo lo marcó
                 if (cred_invalid_local) {
+                    if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
+                        s_credentials_invalid = true;
+                        xSemaphoreGive(s_backend_mutex);
+                    }
                     continue;
                 }
                 
