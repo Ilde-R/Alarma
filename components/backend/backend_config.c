@@ -4,6 +4,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "nvs.h"
+#include "sensor.h"
 #include "backend_config.h"
 
 #define BACKEND_TAG "BACKEND_CONFIG"
@@ -14,16 +15,16 @@
 #define NVS_KEY_SCALE "scale"
 #define NVS_KEY_INTERVAL_MS "interval_ms"
 
-// Valores por defecto
-#define DEFAULT_THRESHOLD 1.20f
-#define DEFAULT_SCALE 0.8095f
+// Valores por defecto (alineados con sensor.h)
+#define DEFAULT_THRESHOLD SENSOR_DEFAULT_UMBRAL
+#define DEFAULT_SCALE SENSOR_DEFAULT_SCALE
 #define DEFAULT_INTERVAL_MS 1000U
 
-// Límites de validación
-#define MIN_THRESHOLD 0.0f
-#define MAX_THRESHOLD 100.0f
-#define MIN_SCALE 0.001f
-#define MAX_SCALE 10.0f
+// Límites de validación (unificados con sensor.h)
+#define MIN_THRESHOLD SENSOR_MIN_THRESHOLD_PSI
+#define MAX_THRESHOLD SENSOR_MAX_THRESHOLD_PSI
+#define MIN_SCALE SENSOR_MIN_SCALE
+#define MAX_SCALE SENSOR_MAX_SCALE
 #define MIN_INTERVAL_MS 100U
 #define MAX_INTERVAL_MS 86400000U  // 24 horas
 
@@ -60,9 +61,9 @@ static bool backend_config_validate(const backend_config_t* config) {
         return false;
     }
     
-    if (config->scale <= MIN_SCALE || config->scale > MAX_SCALE ||
+    if (config->scale < MIN_SCALE || config->scale > MAX_SCALE ||
         isnan(config->scale) || isinf(config->scale)) {
-        ESP_LOGE(BACKEND_TAG, "Scale inválido: %.4f (rango %.3f-%.1f)", 
+        ESP_LOGE(BACKEND_TAG, "Scale inválido: %.4f (rango %.2f-%.1f)",
                  (double)config->scale, (double)MIN_SCALE, (double)MAX_SCALE);
         return false;
     }
@@ -230,21 +231,24 @@ esp_err_t backend_config_clear(void) {
         return err;
     }
 
-    err = nvs_erase_key(handle, NVS_KEY_THRESHOLD);
-    if (err == ESP_OK) {
-        err = nvs_erase_key(handle, NVS_KEY_SCALE);
+    esp_err_t final_err = ESP_OK;
+    const char* keys[] = { NVS_KEY_THRESHOLD, NVS_KEY_SCALE, NVS_KEY_INTERVAL_MS };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        esp_err_t erase_err = nvs_erase_key(handle, keys[i]);
+        if (erase_err != ESP_OK && erase_err != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGE(BACKEND_TAG, "Error borrando clave %s: %s", keys[i], esp_err_to_name(erase_err));
+            final_err = erase_err;
+        }
     }
-    if (err == ESP_OK) {
-        err = nvs_erase_key(handle, NVS_KEY_INTERVAL_MS);
-    }
-    if (err == ESP_OK) {
-        err = nvs_commit(handle);
+
+    if (final_err == ESP_OK) {
+        final_err = nvs_commit(handle);
     }
 
     nvs_close(handle);
-    
-    if (err == ESP_OK) {
+
+    if (final_err == ESP_OK) {
         ESP_LOGI(BACKEND_TAG, "Configuración NVS eliminada");
     }
-    return err;
+    return final_err;
 }

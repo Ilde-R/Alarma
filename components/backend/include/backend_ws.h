@@ -17,7 +17,7 @@
 typedef struct {
     esp_transport_handle_t ws;
     esp_transport_handle_t transport;
-    bool connected;
+    volatile bool connected;
 } backend_ws_t;
 
 /**

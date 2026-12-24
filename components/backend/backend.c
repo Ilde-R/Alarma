@@ -1,3 +1,4 @@
+#include <math.h>
 #include <string.h>
 #include "esp_log.h"
 #include "esp_system.h"
@@ -6,7 +7,6 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "network.h"
-#include "provision.h"
 #include "sensor.h"
 #include "backend.h"
 #include "backend_config.h"
@@ -23,6 +23,9 @@
 #define BACKEND_TASK_PRIORITY 2
 #define BACKEND_LOOP_DELAY_MS 50
 #define BACKEND_MUTEX_TIMEOUT_MS 100
+#define BACKEND_STOP_TIMEOUT_MS 6000
+#define BACKEND_MIN_INTERVAL_MS 100U
+#define BACKEND_MAX_INTERVAL_MS 86400000U
 
 #ifndef BACKEND_HOST
 #define BACKEND_HOST "api.biogestion.nhowt.com"
@@ -44,7 +47,8 @@ static char s_device_key[NETWORK_DEVICE_KEY_MAX_LEN] = "";
 static SemaphoreHandle_t s_backend_mutex = NULL;
 static TaskHandle_t s_backend_task_handle = NULL;
 static bool s_backend_initialized = false;
-static bool s_backend_running = false;
+static volatile bool s_backend_running = false;
+static volatile bool s_stop_requested = false;
 
 /**
  * @brief Copia configuración de forma thread-safe
@@ -83,36 +87,36 @@ static void backend_task(void* arg) {
         xSemaphoreGive(s_backend_mutex);
     }
 
-    for (;;) {
-        // Verificar credenciales inválidas
+    while (!s_stop_requested) {
+        // Verificar credenciales inválidas o solicitud de reprovisionamiento
         bool cred_invalid = false;
+        bool reprovisioning = false;
         if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
             cred_invalid = s_credentials_invalid;
+            reprovisioning = s_reprovisioning;
             xSemaphoreGive(s_backend_mutex);
         }
-        
-        if (cred_invalid) {
-            ESP_LOGW(BACKEND_TAG, "KEY INVALIDA - Limpiando credenciales y reiniciando...");
+
+        if (cred_invalid || reprovisioning) {
+            ESP_LOGW(BACKEND_TAG, "%s - Limpiando credenciales y reiniciando en modo provisión...",
+                     cred_invalid ? "KEY INVALIDA" : "REPROVISIONING SOLICITADO");
+            backend_ws_close(&s_ws);
             network_clear_credentials();
             vTaskDelay(pdMS_TO_TICKS(1000));
             esp_restart();
         }
 
-        // Verificar reprovisioning
-        bool reprovisioning = false;
-        if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
-            reprovisioning = s_reprovisioning;
-            xSemaphoreGive(s_backend_mutex);
-        }
-        
-        if (reprovisioning) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-            continue;
-        }
-
-        // Verificar conectividad de red
+        // Verificar conectividad de red (cerrar WS si WiFi se cayó)
         if (!network_is_connected()) {
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            if (backend_ws_is_connected(&s_ws)) {
+                ESP_LOGW(BACKEND_TAG, "WiFi desconectado. Cerrando sesión WebSocket...");
+                backend_ws_close(&s_ws);
+                if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
+                    s_ws_reconnect_ms = WS_RECONNECT_INITIAL_MS;
+                    xSemaphoreGive(s_backend_mutex);
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(500));
             continue;
         }
 
@@ -127,7 +131,16 @@ static void backend_task(void* arg) {
                 strlcpy(device_key_copy, s_device_key, sizeof(device_key_copy));
             }
 
-            if (backend_ws_connect(&s_ws, BACKEND_HOST, BACKEND_PORT, device_key_copy) != ESP_OK) {
+            esp_err_t conn_err = backend_ws_connect(&s_ws, BACKEND_HOST, BACKEND_PORT, device_key_copy);
+            if (conn_err == ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(BACKEND_TAG, "Autenticación rechazada por servidor (HTTP 401/403).");
+                if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
+                    s_credentials_invalid = true;
+                    xSemaphoreGive(s_backend_mutex);
+                }
+                continue;
+            }
+            if (conn_err != ESP_OK) {
                 unsigned long reconnect_ms;
                 if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
                     reconnect_ms = s_ws_reconnect_ms;
@@ -139,14 +152,20 @@ static void backend_task(void* arg) {
                 } else {
                     reconnect_ms = s_ws_reconnect_ms;
                 }
-                
+
                 ESP_LOGW(BACKEND_TAG, "Fallo de conexion WS. Reintento en %lu ms", reconnect_ms);
-                vTaskDelay(pdMS_TO_TICKS(reconnect_ms));
+                // Dormir en pasos cortos para responder rápido a backend_stop()
+                unsigned long slept = 0;
+                while (!s_stop_requested && slept < reconnect_ms) {
+                    unsigned long step = (reconnect_ms - slept > 200) ? 200 : (reconnect_ms - slept);
+                    vTaskDelay(pdMS_TO_TICKS(step));
+                    slept += step;
+                }
                 continue;
             }
 
             ESP_LOGI(BACKEND_TAG, "WebSocket conectado exitosamente a NestJS");
-            
+
             if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
                 s_ws_reconnect_ms = WS_RECONNECT_INITIAL_MS;
                 now = esp_timer_get_time() / 1000;
@@ -159,7 +178,7 @@ static void backend_task(void* arg) {
         if (backend_ws_is_connected(&s_ws)) {
             char buffer[BACKEND_WS_READ_BUF];
             int length = backend_ws_read_message(&s_ws, buffer, sizeof(buffer));
-            
+
             if (length == BACKEND_WS_READ_AUTH_CLOSE) {
                 ESP_LOGW(BACKEND_TAG, "Servidor cerro WS con codigo 4001: key invalida o revocada.");
                 if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
@@ -170,79 +189,91 @@ static void backend_task(void* arg) {
                 continue;
             }
 
-            if (length == -2) {
-                ESP_LOGW(BACKEND_TAG, "Servidor NestJS cerro WS (Mantenimiento/Reinicio). Esperando para reconectar...");
+            if (length == BACKEND_WS_READ_ERR_SERVER_CLOSE) {
+                ESP_LOGW(BACKEND_TAG, "Servidor NestJS cerro WS (Mantenimiento/Reinicio/EOF). Reconectando...");
                 backend_ws_close(&s_ws);
                 continue;
             }
-            
+
             if (length < 0) {
                 ESP_LOGW(BACKEND_TAG, "Conexion WS perdida repentinamente.");
                 backend_ws_close(&s_ws);
-                continue; 
+                continue;
             }
-            
+
             if (length > 0) {
                 backend_config_t config_copy;
                 backend_copy_config_locked(&config_copy);
-                
-                // Usar variable local para evitar warning de volatile
+
                 bool cred_invalid_local = false;
                 bool config_changed = false;
                 backend_protocol_handle_message(&s_ws, buffer, &config_copy, &cred_invalid_local, &config_changed);
-                
-                // Si la config cambió, actualizar estado compartido y sensor
+
                 if (config_changed) {
-                    if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
-                        s_config = config_copy;
-                        xSemaphoreGive(s_backend_mutex);
+                    bool thresh_ok = sensor_set_threshold(config_copy.threshold);
+                    bool scale_ok = sensor_set_scale(config_copy.scale);
+                    if (thresh_ok && scale_ok) {
+                        if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
+                            s_config = config_copy;
+                            xSemaphoreGive(s_backend_mutex);
+                        }
+                        esp_err_t save_err = backend_config_save(&config_copy);
+                        if (save_err != ESP_OK) {
+                            ESP_LOGW(BACKEND_TAG, "Error persistiendo config WS en NVS: %s",
+                                     esp_err_to_name(save_err));
+                        }
+                    } else {
+                        ESP_LOGW(BACKEND_TAG, "Config WS rechazada por sensor (thresh_ok=%d scale_ok=%d)",
+                                 thresh_ok, scale_ok);
                     }
-                    sensor_set_threshold(config_copy.threshold);
-                    sensor_set_scale(config_copy.scale);
                 }
-                
-                // Actualizar flag de credenciales inválidas si el protocolo lo marcó
+
                 if (cred_invalid_local) {
                     if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
                         s_credentials_invalid = true;
                         xSemaphoreGive(s_backend_mutex);
                     }
+                    backend_ws_close(&s_ws);
                     continue;
                 }
-                
-                // Verificar conexión WS
-                if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
-                    ws_connected = backend_ws_is_connected(&s_ws);
-                    xSemaphoreGive(s_backend_mutex);
-                }
-                
-                if (!ws_connected) {
+
+                if (!backend_ws_is_connected(&s_ws)) {
                     continue;
                 }
             }
 
             now = esp_timer_get_time() / 1000;
             bool alert = sensor_get_alert();
-            
-            bool alert_changed = false;
+
             bool should_send = false;
             if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
-                alert_changed = (alert != s_previous_alert);
-                s_previous_alert = alert;
-                should_send = (now - s_last_reading_ms >= (int64_t) s_config.interval_ms) || alert_changed;
-                if (should_send) {
-                    s_last_reading_ms = now;
-                }
+                bool alert_changed = (alert != s_previous_alert);
+                should_send = (now - s_last_reading_ms >= (int64_t)s_config.interval_ms) || alert_changed;
                 xSemaphoreGive(s_backend_mutex);
             }
 
             if (should_send) {
-                backend_protocol_send_pressure(&s_ws, now);
+                if (backend_protocol_send_pressure(&s_ws, now)) {
+                    if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
+                        s_previous_alert = alert;
+                        s_last_reading_ms = now;
+                        xSemaphoreGive(s_backend_mutex);
+                    }
+                } else {
+                    ESP_LOGW(BACKEND_TAG, "Error enviando lectura por WS. Cerrando para reconectar...");
+                    backend_ws_close(&s_ws);
+                    continue;
+                }
             }
         }
 
         vTaskDelay(pdMS_TO_TICKS(BACKEND_LOOP_DELAY_MS));
     }
+
+    backend_ws_close(&s_ws);
+    s_backend_running = false;
+    s_backend_task_handle = NULL;
+    vTaskDelete(NULL);
 }
 
 /**
@@ -266,32 +297,20 @@ esp_err_t backend_init(void) {
     }
 
     backend_ws_init(&s_ws);
-
-    const char* device_key = network_get_device_key();
-    if (device_key != NULL) {
-        if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
-            strlcpy(s_device_key, device_key, sizeof(s_device_key));
-            xSemaphoreGive(s_backend_mutex);
-        } else {
-            strlcpy(s_device_key, device_key, sizeof(s_device_key));
-        }
-    }
+    network_copy_device_key(s_device_key, sizeof(s_device_key));
 
     esp_err_t config_err = backend_config_load(&s_config);
     if (config_err != ESP_OK) {
         ESP_LOGW(BACKEND_TAG, "No se pudo cargar configuracion previa: %s", esp_err_to_name(config_err));
         backend_config_set_defaults(&s_config);
     }
-    
+
     // Aplicar configuración al sensor (validan y retornan bool)
     sensor_set_threshold(s_config.threshold);
     sensor_set_scale(s_config.scale);
-    
-    if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
-        s_previous_alert = sensor_get_alert();
-        s_backend_initialized = true;
-        xSemaphoreGive(s_backend_mutex);
-    }
+
+    s_previous_alert = sensor_get_alert();
+    s_backend_initialized = true;
 
     ESP_LOGI(BACKEND_TAG, "Backend listo. intervalo=%lu ms escala=%.4f umbral=%.2f",
              (unsigned long) s_config.interval_ms,
@@ -316,6 +335,7 @@ esp_err_t backend_start(void) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    s_stop_requested = false;
     BaseType_t result = xTaskCreate(backend_task, "BackendTask", BACKEND_TASK_STACK, NULL,
                                     BACKEND_TASK_PRIORITY, &s_backend_task_handle);
     if (result == pdPASS) {
@@ -329,24 +349,27 @@ esp_err_t backend_start(void) {
 }
 
 /**
- * @brief Detiene la tarea del backend
+ * @brief Detiene la tarea del backend de forma cooperativa y segura
  * 
- * @return ESP_OK si éxito, ESP_ERR_INVALID_STATE si no corriendo
+ * @return ESP_OK si éxito, ESP_ERR_INVALID_STATE si no corriendo, ESP_ERR_TIMEOUT si no finalizó a tiempo
  */
 esp_err_t backend_stop(void) {
     if (!s_backend_running || s_backend_task_handle == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    vTaskDelete(s_backend_task_handle);
-    s_backend_task_handle = NULL;
-    s_backend_running = false;
-    
-    // Cerrar WebSocket si está conectado
-    if (backend_ws_is_connected(&s_ws)) {
-        backend_ws_close(&s_ws);
+    s_stop_requested = true;
+    int waited_ms = 0;
+    while (s_backend_task_handle != NULL && waited_ms < BACKEND_STOP_TIMEOUT_MS) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        waited_ms += 20;
     }
-    
+
+    if (s_backend_task_handle != NULL) {
+        ESP_LOGW(BACKEND_TAG, "Timeout esperando cierre cooperativo de BackendTask");
+        return ESP_ERR_TIMEOUT;
+    }
+
     ESP_LOGI(BACKEND_TAG, "Tarea backend detenida");
     return ESP_OK;
 }
@@ -395,27 +418,33 @@ bool backend_set_config(const backend_config_t* config) {
         return false;
     }
 
-    // Validar configuración
-    if (config->interval_ms < 100) {  // Mínimo 100ms
-        ESP_LOGE(BACKEND_TAG, "interval_ms muy bajo (min 100)");
+    // Validar configuración con los mismos rangos que sensor y backend_config
+    if (config->interval_ms < BACKEND_MIN_INTERVAL_MS || config->interval_ms > BACKEND_MAX_INTERVAL_MS) {
+        ESP_LOGE(BACKEND_TAG, "interval_ms fuera de rango (%u-%u)",
+                 BACKEND_MIN_INTERVAL_MS, BACKEND_MAX_INTERVAL_MS);
         return false;
     }
-    if (config->threshold < 0.0f) {
-        ESP_LOGE(BACKEND_TAG, "threshold inválido");
+    if (isnan(config->threshold) || isinf(config->threshold) ||
+        config->threshold < SENSOR_MIN_THRESHOLD_PSI || config->threshold > SENSOR_MAX_THRESHOLD_PSI) {
+        ESP_LOGE(BACKEND_TAG, "threshold fuera de rango (%.2f-%.2f)",
+                 (double)SENSOR_MIN_THRESHOLD_PSI, (double)SENSOR_MAX_THRESHOLD_PSI);
         return false;
     }
-    if (config->scale <= 0.0f) {
-        ESP_LOGE(BACKEND_TAG, "scale inválido");
+    if (isnan(config->scale) || isinf(config->scale) ||
+        config->scale < SENSOR_MIN_SCALE || config->scale > SENSOR_MAX_SCALE) {
+        ESP_LOGE(BACKEND_TAG, "scale fuera de rango (%.2f-%.2f)",
+                 (double)SENSOR_MIN_SCALE, (double)SENSOR_MAX_SCALE);
+        return false;
+    }
+
+    if (!sensor_set_threshold(config->threshold) || !sensor_set_scale(config->scale)) {
+        ESP_LOGE(BACKEND_TAG, "El sensor rechazó la configuración");
         return false;
     }
 
     if (!backend_update_config_locked(config)) {
         return false;
     }
-
-    // Aplicar al sensor
-    sensor_set_threshold(config->threshold);
-    sensor_set_scale(config->scale);
 
     // Guardar en NVS
     esp_err_t err = backend_config_save(config);

@@ -1,6 +1,8 @@
+#include <math.h>
 #include "xgzp6847a.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "soc/soc_caps.h"
 
 #define XGZP6847A_NUM_SAMPLES 16
 #define XGZP6847A_SAMPLE_DELAY_US 50
@@ -27,9 +29,21 @@ esp_err_t xgzp6847a_init(xgzp6847a_t* sensor, const xgzp6847a_config_t* config) 
         return ESP_ERR_INVALID_ARG;
     }
 
-    // Validar configuración (ESP32-C3: ADC_UNIT_1=0, ADC_UNIT_2=1; canales 0-9)
-    if (config->adc_unit > ADC_UNIT_2 || config->adc_channel > ADC_CHANNEL_9) {
-        ESP_LOGE(TAG, "ADC unit/channel inválido");
+    // Validar configuración según capacidades reales del SoC (ESP32-C3: ADC1 ch 0-4, ADC2 ch 0)
+    if (config->adc_unit != ADC_UNIT_1 && config->adc_unit != ADC_UNIT_2) {
+        ESP_LOGE(TAG, "ADC unit inválido: %d", (int)config->adc_unit);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if ((int)config->adc_channel < 0 || (int)config->adc_channel >= SOC_ADC_CHANNEL_NUM(config->adc_unit)) {
+        ESP_LOGE(TAG, "ADC channel inválido para unidad %d: %d (max %d)",
+                 (int)config->adc_unit, (int)config->adc_channel,
+                 SOC_ADC_CHANNEL_NUM(config->adc_unit) - 1);
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (isnan(config->offset_mv) || isinf(config->offset_mv) ||
+        isnan(config->full_scale_mv) || isinf(config->full_scale_mv) ||
+        isnan(config->max_pressure_kpa) || isinf(config->max_pressure_kpa)) {
+        ESP_LOGE(TAG, "Parámetros float inválidos (NaN/Inf)");
         return ESP_ERR_INVALID_ARG;
     }
     if (config->offset_mv >= config->full_scale_mv) {
@@ -39,6 +53,11 @@ esp_err_t xgzp6847a_init(xgzp6847a_t* sensor, const xgzp6847a_config_t* config) 
     if (config->max_pressure_kpa <= 0.0f) {
         ESP_LOGE(TAG, "max_pressure_kpa debe ser > 0");
         return ESP_ERR_INVALID_ARG;
+    }
+    if (config->full_scale_mv > (float)XGZP6847A_ADC_REF_MV) {
+        ESP_LOGW(TAG, "full_scale_mv (%.1f mV) supera la referencia ADC (%d mV); "
+                      "las lecturas saturarán antes del fondo de escala",
+                 (double)config->full_scale_mv, XGZP6847A_ADC_REF_MV);
     }
 
     sensor->config = *config;

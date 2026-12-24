@@ -24,6 +24,7 @@ typedef enum {
 } network_status_t;
 
 typedef void (*network_rescue_cb_t)(void);
+typedef void (*network_recovered_cb_t)(void);
 
 esp_err_t network_init(void);
 
@@ -32,6 +33,8 @@ network_status_t network_get_status(void);
 bool network_is_connected(void);
 
 esp_err_t network_get_ip(char* ip_str, size_t max_len);
+
+esp_err_t network_copy_device_key(char* out, size_t max_len);
 
 const char* network_get_device_key(void);
 
@@ -50,5 +53,7 @@ esp_err_t network_ap_start(wifi_mode_t mode);
 esp_err_t network_ap_stop(void);
 
 esp_err_t network_set_rescue_callback(network_rescue_cb_t cb);
+
+esp_err_t network_set_recovered_callback(network_recovered_cb_t cb);
 
 #endif

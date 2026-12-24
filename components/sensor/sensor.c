@@ -16,16 +16,22 @@
 #define SENSOR_TASK_WDT_TIMEOUT_MS 10000
 #define SENSOR_MAX_CONFIRMATIONS 100
 #define SENSOR_HYSTERESIS_PSI 0.05f
+#define SENSOR_JUMP_CONFIRMATIONS 2
+#define SENSOR_STOP_TIMEOUT_MS 2000
 
 static const char *TAG = "SENSOR_LOGIC";
 
 static xgzp6847a_t pressure_sensor;
 static float current_pressure = 0.0f;
 static float last_valid_pressure = 0.0f;
+static bool has_valid_pressure = false;
+static int suspicious_jump_counter = 0;
 static float current_threshold = SENSOR_DEFAULT_UMBRAL;
 static float current_scale = SENSOR_DEFAULT_SCALE;
 static bool alert_active = false;
 static int confirmation_counter = 0;
+static bool s_sensor_initialized = false;
+static volatile bool s_sensor_stop_requested = false;
 static TaskHandle_t sensor_task_handle = NULL;
 static SemaphoreHandle_t sensor_mutex = NULL;
 
@@ -34,21 +40,35 @@ static SemaphoreHandle_t sensor_mutex = NULL;
  * @return ESP_OK si éxito, error del driver si falla
  */
 esp_err_t sensor_init(void) {
+    if (s_sensor_initialized) {
+        ESP_LOGW(TAG, "Sensor ya inicializado");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = gpio_reset_pin(SENSOR_OUTPUT_PIN);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "GPIO reset failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
     gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << SENSOR_OUTPUT_PIN),
         .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = 0,
-        .pull_down_en = 0,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE
     };
-    esp_err_t err = gpio_config(&io_conf);
+    err = gpio_config(&io_conf);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "GPIO config failed: %s", esp_err_to_name(err));
         return err;
     }
     gpio_set_level(SENSOR_OUTPUT_PIN, 0);
 
-    led_init();
+    esp_err_t led_err = led_init();
+    if (led_err != ESP_OK && led_err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "LED init warning: %s", esp_err_to_name(led_err));
+    }
 
     xgzp6847a_config_t hl_config = {
         .adc_unit = SENSOR_ADC_UNIT,
@@ -64,7 +84,15 @@ esp_err_t sensor_init(void) {
         return ESP_ERR_NO_MEM;
     }
 
-    return xgzp6847a_init(&pressure_sensor, &hl_config);
+    err = xgzp6847a_init(&pressure_sensor, &hl_config);
+    if (err != ESP_OK) {
+        vSemaphoreDelete(sensor_mutex);
+        sensor_mutex = NULL;
+        return err;
+    }
+
+    s_sensor_initialized = true;
+    return ESP_OK;
 }
 
 /**
@@ -76,27 +104,47 @@ static void sensor_task(void *pvParameters) {
 
     esp_task_wdt_add(NULL);
 
-    while (1) {
+    while (!s_sensor_stop_requested) {
         esp_task_wdt_reset();
 
         esp_err_t read_err = xgzp6847a_read(&pressure_sensor, &reading);
         if (read_err == ESP_OK) {
-            float new_pressure = reading.pressure_kpa * KPA_TO_PSI * current_scale;
+            float scale_snapshot = SENSOR_DEFAULT_SCALE;
+            if (xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                scale_snapshot = current_scale;
+                xSemaphoreGive(sensor_mutex);
+            }
+
+            float new_pressure = reading.pressure_kpa * KPA_TO_PSI * scale_snapshot;
 
             if (new_pressure > SENSOR_MAX_PSI) {
                 ESP_LOGW(TAG, "Tope superado (Calc: %.2f PSI | Scale: %.4f). Limitando a %.2f PSI",
-                         new_pressure, current_scale, SENSOR_MAX_PSI);
+                         new_pressure, scale_snapshot, SENSOR_MAX_PSI);
                 new_pressure = SENSOR_MAX_PSI;
             }
 
-            bool is_startup = (last_valid_pressure < 0.1f);
-
-            if (!is_startup && fabs(new_pressure - last_valid_pressure) > SUSPICIOUS_JUMP_PSI) {
-                ESP_LOGW(TAG, "Salto ignorado! Ant: %.2f PSI, Nuevo: %.2f PSI", last_valid_pressure, new_pressure);
+            bool accept_reading = true;
+            if (has_valid_pressure && fabsf(new_pressure - last_valid_pressure) > SUSPICIOUS_JUMP_PSI) {
+                suspicious_jump_counter++;
+                if (suspicious_jump_counter < SENSOR_JUMP_CONFIRMATIONS) {
+                    ESP_LOGW(TAG, "Salto sospechoso (%d/%d) ignorado! Ant: %.2f PSI, Nuevo: %.2f PSI",
+                             suspicious_jump_counter, SENSOR_JUMP_CONFIRMATIONS,
+                             last_valid_pressure, new_pressure);
+                    accept_reading = false;
+                } else {
+                    ESP_LOGW(TAG, "Salto confirmado como cambio real: %.2f -> %.2f PSI",
+                             last_valid_pressure, new_pressure);
+                    suspicious_jump_counter = 0;
+                }
             } else {
+                suspicious_jump_counter = 0;
+            }
+
+            if (accept_reading) {
                 if (xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                     current_pressure = new_pressure;
                     last_valid_pressure = new_pressure;
+                    has_valid_pressure = true;
 
                     float threshold_low = current_threshold - SENSOR_HYSTERESIS_PSI;
                     float threshold_high = current_threshold + SENSOR_HYSTERESIS_PSI;
@@ -121,6 +169,9 @@ static void sensor_task(void *pvParameters) {
                         } else {
                             ESP_LOGI(TAG, "Presion normal. Actual: %.2f PSI", current_pressure);
                         }
+                    } else if (!alert_active) {
+                        // En banda muerta sin alerta activa, no acumular lecturas bajas aisladas
+                        confirmation_counter = 0;
                     }
                     xSemaphoreGive(sensor_mutex);
                 }
@@ -129,23 +180,43 @@ static void sensor_task(void *pvParameters) {
             ESP_LOGE(TAG, "Failed to read sensor hardware: %s", esp_err_to_name(read_err));
         }
 
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
     }
+
+    esp_task_wdt_delete(NULL);
+    sensor_task_handle = NULL;
+    vTaskDelete(NULL);
 }
 
 /**
  * @brief Inicia task de sensor y registra en Task Watchdog
- * @return ESP_OK si éxito, ESP_FAIL si no pudo crear task
+ * @return ESP_OK si éxito, ESP_ERR_INVALID_STATE si no inicializado o ya corriendo, ESP_FAIL si error
  */
 esp_err_t sensor_start(void) {
-    // Inicializar TWDT una sola vez (idempotente)
+    if (!s_sensor_initialized) {
+        ESP_LOGE(TAG, "Sensor no inicializado");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (sensor_task_handle != NULL) {
+        ESP_LOGW(TAG, "Sensor task ya está en ejecución");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Configurar o reconfigurar TWDT (en ESP-IDF suele venir pre-inicializado en arranque)
     esp_task_wdt_config_t twdt_config = {
         .timeout_ms = SENSOR_TASK_WDT_TIMEOUT_MS,
-        .idle_core_mask = 0,
+        .idle_core_mask = (1 << 0),
         .trigger_panic = true
     };
-    esp_task_wdt_init(&twdt_config);
+    esp_err_t wdt_err = esp_task_wdt_init(&twdt_config);
+    if (wdt_err == ESP_ERR_INVALID_STATE) {
+        wdt_err = esp_task_wdt_reconfigure(&twdt_config);
+    }
+    if (wdt_err != ESP_OK) {
+        ESP_LOGW(TAG, "No se pudo configurar TWDT: %s", esp_err_to_name(wdt_err));
+    }
 
+    s_sensor_stop_requested = false;
     BaseType_t res = xTaskCreate(sensor_task, "sensor_task",
                                  SENSOR_TASK_STACK_SIZE, NULL,
                                  SENSOR_TASK_PRIORITY, &sensor_task_handle);
@@ -166,9 +237,24 @@ esp_err_t sensor_stop(void) {
     if (sensor_task_handle == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    vTaskDelete(sensor_task_handle);
-    sensor_task_handle = NULL;
-    esp_task_wdt_delete(NULL);
+
+    TaskHandle_t handle = sensor_task_handle;
+    s_sensor_stop_requested = true;
+    xTaskNotifyGive(handle);
+
+    int waited_ms = 0;
+    while (sensor_task_handle != NULL && waited_ms < SENSOR_STOP_TIMEOUT_MS) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        waited_ms += 10;
+    }
+
+    if (sensor_task_handle != NULL) {
+        ESP_LOGW(TAG, "Timeout deteniendo sensor_task; forzando salida");
+        esp_task_wdt_delete(sensor_task_handle);
+        vTaskDelete(sensor_task_handle);
+        sensor_task_handle = NULL;
+    }
+
     ESP_LOGI(TAG, "Sensor task stopped");
     return ESP_OK;
 }
@@ -178,6 +264,9 @@ esp_err_t sensor_stop(void) {
  * @return Presión en PSI
  */
 float sensor_get_pressure(void) {
+    if (sensor_mutex == NULL) {
+        return current_pressure;
+    }
     float pressure = 0.0f;
     if (xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         pressure = current_pressure;
@@ -191,6 +280,9 @@ float sensor_get_pressure(void) {
  * @return Umbral en PSI
  */
 float sensor_get_threshold(void) {
+    if (sensor_mutex == NULL) {
+        return current_threshold;
+    }
     float threshold = 0.0f;
     if (xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         threshold = current_threshold;
@@ -201,12 +293,14 @@ float sensor_get_threshold(void) {
 
 /**
  * @brief Establece umbral de alarma con validación (thread-safe)
- * @param psi Umbral en PSI (0.1 - SENSOR_MAX_PSI)
+ * @param psi Umbral en PSI (SENSOR_MIN_THRESHOLD_PSI - SENSOR_MAX_THRESHOLD_PSI)
  * @return true si se aplicó, false si valor inválido
  */
 bool sensor_set_threshold(float psi) {
-    if (isnan(psi) || isinf(psi) || psi < 0.1f || psi > SENSOR_MAX_PSI) {
-        ESP_LOGW(TAG, "Threshold inválido ignorado: %.2f PSI (rango 0.1-%.2f)", psi, SENSOR_MAX_PSI);
+    if (sensor_mutex == NULL || isnan(psi) || isinf(psi) ||
+        psi < SENSOR_MIN_THRESHOLD_PSI || psi > SENSOR_MAX_THRESHOLD_PSI) {
+        ESP_LOGW(TAG, "Threshold inválido ignorado: %.2f PSI (rango %.2f-%.2f)",
+                 psi, SENSOR_MIN_THRESHOLD_PSI, SENSOR_MAX_THRESHOLD_PSI);
         return false;
     }
     if (xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -223,6 +317,9 @@ bool sensor_set_threshold(float psi) {
  * @return true si alarma activa
  */
 bool sensor_get_alert(void) {
+    if (sensor_mutex == NULL) {
+        return alert_active;
+    }
     bool alert = false;
     if (xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         alert = alert_active;
@@ -233,12 +330,14 @@ bool sensor_get_alert(void) {
 
 /**
  * @brief Establece factor de escala con validación (thread-safe)
- * @param scale Factor (0.05 - 10.0)
+ * @param scale Factor (SENSOR_MIN_SCALE - SENSOR_MAX_SCALE)
  * @return true si se aplicó, false si valor inválido
  */
 bool sensor_set_scale(float scale) {
-    if (isnan(scale) || isinf(scale) || scale < 0.05f || scale > 10.0f) {
-        ESP_LOGW(TAG, "Escala inválida ignorada: %.2f (rango 0.05-10.0)", scale);
+    if (sensor_mutex == NULL || isnan(scale) || isinf(scale) ||
+        scale < SENSOR_MIN_SCALE || scale > SENSOR_MAX_SCALE) {
+        ESP_LOGW(TAG, "Escala inválida ignorada: %.2f (rango %.2f-%.2f)",
+                 scale, SENSOR_MIN_SCALE, SENSOR_MAX_SCALE);
         return false;
     }
     if (xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {

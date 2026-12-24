@@ -136,15 +136,30 @@ esp_err_t led_blink(uint8_t times, uint32_t on_ms, uint32_t off_ms) {
     }
 
     for (uint8_t i = 0; i < times; i++) {
-        esp_err_t err = led_set_alert(true);
+        if (xSemaphoreTake(s_led_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+        esp_err_t err = gpio_set_level(s_led_gpio, LED_ACTIVE_LEVEL);
+        xSemaphoreGive(s_led_mutex);
         if (err != ESP_OK) return err;
         vTaskDelay(pdMS_TO_TICKS(on_ms));
-        
-        err = led_set_alert(false);
+
+        if (xSemaphoreTake(s_led_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
+        err = gpio_set_level(s_led_gpio, LED_INACTIVE_LEVEL);
+        xSemaphoreGive(s_led_mutex);
         if (err != ESP_OK) return err;
         if (i < times - 1) {
             vTaskDelay(pdMS_TO_TICKS(off_ms));
         }
+    }
+
+    // Restaurar el estado de alerta real al terminar el parpadeo
+    if (xSemaphoreTake(s_led_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        int level = s_led_current_state ? LED_ACTIVE_LEVEL : LED_INACTIVE_LEVEL;
+        gpio_set_level(s_led_gpio, level);
+        xSemaphoreGive(s_led_mutex);
     }
     return ESP_OK;
 }

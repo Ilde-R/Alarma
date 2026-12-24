@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
+#include <math.h>
 #include "esp_log.h"
 #include "sensor.h"
 #include "backend_protocol.h"
@@ -13,89 +15,38 @@
 // Constantes centralizadas
 #define BACKEND_MSG_MAX 512
 #define BACKEND_EVENT_MAX_LEN 64
-#define BACKEND_VALUE_MAX_LEN 64
+#define BACKEND_MAX_INTERVAL_SEC 86400UL  // 24 horas
 
 /**
- * @brief Extrae un valor string de JSON simple (clave: "valor")
- * 
- * Parser básico para JSON plano sin anidamiento. No maneja escapes complejos.
- * Para JSON complejo, usar cJSON.
- * 
- * @param json JSON string (null-terminated)
- * @param key Clave a buscar (sin comillas)
- * @param out Buffer de salida
- * @param out_len Tamaño del buffer de salida
- * @return true si encontrado y copiado, false en caso contrario
+ * @brief Avanza sobre un string JSON (desde la comilla de apertura) respetando escapes
  */
-static bool json_get_string(const char* json, const char* key, char* out, size_t out_len) {
-    if (json == NULL || key == NULL || out == NULL || out_len == 0) {
-        return false;
+static const char* json_skip_string(const char* p) {
+    if (p == NULL || *p != '"') {
+        return NULL;
     }
-
-    size_t key_len = strlen(key);
-    const char* p = json;
-
-    while ((p = strstr(p, "\"")) != NULL) {
-        const char* key_start = p + 1;
-        
-        // Verificar que coincida la clave
-        if (strncmp(key_start, key, key_len) != 0 || key_start[key_len] != '"') {
-            p = key_start;
-            continue;
-        }
-
-        const char* value = key_start + key_len + 1;  // Después de "key"
-        
-        // Saltar whitespace
-        while (*value && isspace((unsigned char)*value)) value++;
-        
-        // Verificar dos puntos
-        if (*value++ != ':') {
-            p = key_start;
-            continue;
-        }
-        
-        // Saltar whitespace
-        while (*value && isspace((unsigned char)*value)) value++;
-        
-        // Verificar comilla de apertura del valor string
-        if (*value++ != '"') {
-            p = key_start;
-            continue;
-        }
-
-        // Copiar valor hasta comilla de cierre (manejar escapes básicos)
-        size_t index = 0;
-        while (*value && *value != '"') {
-            if (*value == '\\' && value[1] != '\0') {
-                value++;  // Saltar escape, copiar carácter siguiente
+    p++;
+    while (*p != '\0') {
+        if (*p == '\\') {
+            p++;
+            if (*p == '\0') {
+                return NULL;
             }
-            if (index + 1 < out_len) {
-                out[index++] = *value;
-            }
-            value++;
+        } else if (*p == '"') {
+            return p + 1;
         }
-
-        if (*value == '"') {
-            out[index] = '\0';
-            return true;
-        }
-        return false;  // JSON truncado
+        p++;
     }
-    return false;
+    return NULL;
 }
 
 /**
- * @brief Extrae un valor numérico de JSON como string (clave: 123.45)
- * 
- * Retorna puntero al inicio del número dentro del JSON original.
- * El caller debe copiar si necesita persistir el valor.
- * 
- * @param json JSON string
- * @param key Clave a buscar
- * @return Puntero al número en json, o NULL si no encontrado
+ * @brief Busca el valor asociado a una clave JSON sin confundir valores string con claves
+ *
+ * Soporta objetos planos y anidados (ej. {"event":"...","data":{"threshold":1.2}}).
+ *
+ * @return Puntero al inicio del valor tras ':', o NULL si no se encuentra
  */
-static const char* json_get_number_str(const char* json, const char* key) {
+static const char* json_find_value(const char* json, const char* key) {
     if (json == NULL || key == NULL) {
         return NULL;
     }
@@ -103,97 +54,159 @@ static const char* json_get_number_str(const char* json, const char* key) {
     size_t key_len = strlen(key);
     const char* p = json;
 
-    while ((p = strstr(p, "\"")) != NULL) {
-        const char* key_start = p + 1;
-        
-        if (strncmp(key_start, key, key_len) != 0 || key_start[key_len] != '"') {
-            p = key_start;
+    while (*p != '\0') {
+        if (*p != '"') {
+            p++;
             continue;
         }
 
-        const char* value = key_start + key_len + 1;
-        
-        while (*value && isspace((unsigned char)*value)) value++;
-        
-        if (*value++ != ':') {
-            p = key_start;
-            continue;
+        const char* str_start = p + 1;
+        const char* after_str = json_skip_string(p);
+        if (after_str == NULL) {
+            return NULL;  // JSON truncado
         }
-        
-        while (*value && isspace((unsigned char)*value)) value++;
-        
-        // Verificar que empiece con dígito, signo o punto
-        if (*value && (isdigit((unsigned char)*value) || *value == '-' || *value == '+')) {
-            return value;
+
+        size_t str_len = (size_t)((after_str - 1) - str_start);
+        const char* q = after_str;
+        while (*q && isspace((unsigned char)*q)) q++;
+
+        if (*q == ':') {
+            q++;
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (str_len == key_len && strncmp(str_start, key, key_len) == 0) {
+                return q;
+            }
+            p = q;
+        } else {
+            // Era un valor string, saltarlo completo
+            p = after_str;
         }
-        
-        p = key_start;
     }
+
     return NULL;
 }
 
 /**
- * @brief Convierte string a float con validación
- * 
- * @param str String a convertir
- * @param[out] out Puntero para resultado
- * @return true si conversión exitosa, false si error
+ * @brief Extrae un valor string de JSON sin truncar silenciosamente
+ */
+static bool json_get_string(const char* json, const char* key, char* out, size_t out_len) {
+    if (json == NULL || key == NULL || out == NULL || out_len == 0) {
+        return false;
+    }
+
+    const char* value = json_find_value(json, key);
+    if (value == NULL || *value != '"') {
+        return false;
+    }
+    value++;
+
+    size_t index = 0;
+    while (*value != '\0' && *value != '"') {
+        char c;
+        if (*value == '\\') {
+            value++;
+            if (*value == '\0') {
+                return false;
+            }
+            switch (*value) {
+                case '"': c = '"'; break;
+                case '\\': c = '\\'; break;
+                case '/': c = '/'; break;
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                default: c = *value; break;
+            }
+        } else {
+            c = *value;
+        }
+
+        if (index + 1 >= out_len) {
+            return false;  // No truncar silenciosamente
+        }
+        out[index++] = c;
+        value++;
+    }
+
+    if (*value != '"') {
+        return false;  // JSON truncado
+    }
+    out[index] = '\0';
+    return true;
+}
+
+/**
+ * @brief Extrae un valor numérico de JSON como puntero al número dentro del JSON original
+ */
+static const char* json_get_number_str(const char* json, const char* key) {
+    const char* value = json_find_value(json, key);
+    if (value != NULL && (isdigit((unsigned char)*value) || *value == '-' || *value == '+')) {
+        return value;
+    }
+    return NULL;
+}
+
+static bool is_json_value_delimiter(char c) {
+    return c == '\0' || c == ',' || c == '}' || c == ']';
+}
+
+/**
+ * @brief Convierte string a float con validación de finitud y delimitadores
  */
 static bool parse_float(const char* str, float* out) {
     if (str == NULL || out == NULL) {
         return false;
     }
-    
+
+    errno = 0;
     char* end = NULL;
     float val = strtof(str, &end);
-    
-    // Verificar que se consumió algo y no hay caracteres inválidos
-    if (end == str) {
+
+    if (end == str || errno == ERANGE || isnan(val) || isinf(val)) {
         return false;
     }
-    
-    // Saltar whitespace final
+
     while (*end && isspace((unsigned char)*end)) end++;
-    
-    // Debe terminar en , } o fin de string
-    if (*end && *end != ',' && *end != '}') {
+    if (!is_json_value_delimiter(*end)) {
         return false;
     }
-    
+
     *out = val;
     return true;
 }
 
 /**
- * @brief Convierte string a unsigned long con validación
- * 
- * @param str String a convertir
- * @param[out] out Puntero para resultado
- * @param max_val Valor máximo permitido
- * @return true si conversión exitosa y en rango, false si error
+ * @brief Convierte string a unsigned long rechazando negativos y overflow
  */
 static bool parse_ulong(const char* str, unsigned long* out, unsigned long max_val) {
     if (str == NULL || out == NULL) {
         return false;
     }
-    
+
+    while (*str && isspace((unsigned char)*str)) str++;
+    if (!isdigit((unsigned char)*str)) {
+        return false;  // Rechazar negativos y signos inválidos
+    }
+
+    errno = 0;
     char* end = NULL;
     unsigned long val = strtoul(str, &end, 10);
-    
-    if (end == str) {
+
+    if (end == str || errno == ERANGE) {
         return false;
     }
-    
+
     while (*end && isspace((unsigned char)*end)) end++;
-    
-    if (*end && *end != ',' && *end != '}') {
+    if (!is_json_value_delimiter(*end)) {
         return false;
     }
-    
+
     if (val == 0 || val > max_val) {
         return false;
     }
-    
+
     *out = val;
     return true;
 }
@@ -213,6 +226,10 @@ bool backend_protocol_send_pressure(backend_ws_t* ws, int64_t timestamp_ms) {
     }
 
     float psi = sensor_get_pressure();
+    if (isnan(psi) || isinf(psi)) {
+        ESP_LOGE(BACKEND_TAG, "Presión inválida (NaN/Inf), omitiendo envío");
+        return false;
+    }
     char payload[BACKEND_MSG_MAX];
     
     int written = snprintf(payload, sizeof(payload),
@@ -271,32 +288,34 @@ bool backend_protocol_handle_message(backend_ws_t* ws, const char* message,
         if (value != NULL) {
             float new_threshold;
             if (parse_float(value, &new_threshold)) {
-                if (new_threshold >= 0.0f) {
+                if (new_threshold >= SENSOR_MIN_THRESHOLD_PSI && new_threshold <= SENSOR_MAX_THRESHOLD_PSI) {
                     config->threshold = new_threshold;
-                    sensor_set_threshold(new_threshold);
                     *config_changed = true;
-                    ESP_LOGI(BACKEND_TAG, "Nuevo umbral recibido: %.2f", (double) new_threshold);
+                    ESP_LOGI(BACKEND_TAG, "Nuevo umbral recibido: %.2f PSI", (double)new_threshold);
                 } else {
-                    ESP_LOGW(BACKEND_TAG, "Threshold inválido (negativo): %.2f", (double) new_threshold);
+                    ESP_LOGW(BACKEND_TAG, "Threshold fuera de rango (%.2f-%.2f): %.2f",
+                             (double)SENSOR_MIN_THRESHOLD_PSI, (double)SENSOR_MAX_THRESHOLD_PSI,
+                             (double)new_threshold);
                 }
             } else {
                 ESP_LOGW(BACKEND_TAG, "Error parseando threshold");
             }
         }
         return true;
-        
+
     } else if (strcmp(event, "device_config_update") == 0) {
         bool any_change = false;
-        
+
         const char* value = json_get_number_str(message, "saveIntervalSeconds");
         if (value != NULL) {
             unsigned long seconds;
-            if (parse_ulong(value, &seconds, UINT32_MAX / 1000U)) {
-                config->interval_ms = (uint32_t) seconds * 1000U;
+            if (parse_ulong(value, &seconds, BACKEND_MAX_INTERVAL_SEC)) {
+                config->interval_ms = (uint32_t)seconds * 1000U;
                 any_change = true;
                 ESP_LOGI(BACKEND_TAG, "Nuevo intervalo recibido: %lu segundos", seconds);
             } else {
-                ESP_LOGW(BACKEND_TAG, "Intervalo saveIntervalSeconds inválido");
+                ESP_LOGW(BACKEND_TAG, "Intervalo saveIntervalSeconds inválido (rango 1-%lu)",
+                         BACKEND_MAX_INTERVAL_SEC);
             }
         }
 
@@ -304,19 +323,20 @@ bool backend_protocol_handle_message(backend_ws_t* ws, const char* message,
         if (value != NULL) {
             float new_scale;
             if (parse_float(value, &new_scale)) {
-                if (new_scale > 0.0f) {
+                if (new_scale >= SENSOR_MIN_SCALE && new_scale <= SENSOR_MAX_SCALE) {
                     config->scale = new_scale;
-                    sensor_set_scale(new_scale);
                     any_change = true;
-                    ESP_LOGI(BACKEND_TAG, "Nueva escala recibida: %.4f", (double) new_scale);
+                    ESP_LOGI(BACKEND_TAG, "Nueva escala recibida: %.4f", (double)new_scale);
                 } else {
-                    ESP_LOGW(BACKEND_TAG, "Scale inválido (debe ser > 0): %.4f", (double) new_scale);
+                    ESP_LOGW(BACKEND_TAG, "Scale fuera de rango (%.2f-%.2f): %.4f",
+                             (double)SENSOR_MIN_SCALE, (double)SENSOR_MAX_SCALE,
+                             (double)new_scale);
                 }
             } else {
                 ESP_LOGW(BACKEND_TAG, "Error parseando scaleFactor");
             }
         }
-        
+
         *config_changed = any_change;
         return true;
         
