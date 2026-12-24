@@ -26,6 +26,7 @@
 #define BACKEND_STOP_TIMEOUT_MS 6000
 #define BACKEND_MIN_INTERVAL_MS 100U
 #define BACKEND_MAX_INTERVAL_MS 86400000U
+#define BACKEND_LIVE_SEND_INTERVAL_MS 1000LL      // Envío en tiempo real por WS (1 s)
 #define BACKEND_DEVICE_INFO_INTERVAL_MS 300000LL  // 5 minutos
 
 #ifndef BACKEND_HOST
@@ -267,7 +268,7 @@ static void backend_task(void* arg) {
             bool should_send = send_initial_reading;
             if (!should_send && xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
                 bool alert_changed = (alert != s_previous_alert);
-                should_send = (now - s_last_reading_ms >= (int64_t)s_config.interval_ms) || alert_changed;
+                should_send = (now - s_last_reading_ms >= BACKEND_LIVE_SEND_INTERVAL_MS) || alert_changed;
                 xSemaphoreGive(s_backend_mutex);
             }
 
