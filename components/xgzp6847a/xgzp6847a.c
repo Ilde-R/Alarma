@@ -62,6 +62,8 @@ esp_err_t xgzp6847a_init(xgzp6847a_t* sensor, const xgzp6847a_config_t* config) 
 
     sensor->config = *config;
     sensor->adc_handle = NULL;
+    sensor->cali_handle = NULL;
+    sensor->cali_enabled = false;
 
     adc_oneshot_unit_init_cfg_t init_config = {
         .unit_id = sensor->config.adc_unit,
@@ -83,8 +85,29 @@ esp_err_t xgzp6847a_init(xgzp6847a_t* sensor, const xgzp6847a_config_t* config) 
         ESP_LOGE(TAG, "Error al configurar canal ADC: %s", esp_err_to_name(err));
         adc_oneshot_del_unit(sensor->adc_handle);
         sensor->adc_handle = NULL;
+        return err;
     }
-    return err;
+
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    adc_cali_curve_fitting_config_t cali_config = {
+        .unit_id = sensor->config.adc_unit,
+        .chan = sensor->config.adc_channel,
+        .atten = XGZP6847A_ADC_ATTEN,
+        .bitwidth = XGZP6847A_ADC_BITWIDTH,
+    };
+    esp_err_t cali_err = adc_cali_create_scheme_curve_fitting(&cali_config, &sensor->cali_handle);
+    if (cali_err == ESP_OK) {
+        sensor->cali_enabled = true;
+        ESP_LOGI(TAG, "Calibración ADC por eFuse (curve fitting) habilitada");
+    } else {
+        ESP_LOGW(TAG, "Calibración ADC no disponible (%s); usando conversión lineal",
+                 esp_err_to_name(cali_err));
+    }
+#else
+    ESP_LOGW(TAG, "Curve fitting no soportado en este SoC; usando conversión lineal");
+#endif
+
+    return ESP_OK;
 }
 
 /**
@@ -118,8 +141,21 @@ esp_err_t xgzp6847a_read(xgzp6847a_t* sensor, xgzp6847a_reading_t* reading) {
     int raw_val = sum_raw / XGZP6847A_NUM_SAMPLES;
     reading->raw_adc = raw_val;
 
-    // Convertir raw ADC a voltaje en el pin (mV)
-    float pin_voltage_mv = ((float)raw_val * XGZP6847A_ADC_REF_MV) / XGZP6847A_ADC_MAX_RAW;
+    // Convertir raw ADC a voltaje en el pin (mV) usando calibración eFuse si está disponible
+    float pin_voltage_mv = 0.0f;
+    if (sensor->cali_enabled && sensor->cali_handle != NULL) {
+        int calibrated_mv = 0;
+        esp_err_t cali_err = adc_cali_raw_to_voltage(sensor->cali_handle, raw_val, &calibrated_mv);
+        if (cali_err == ESP_OK) {
+            pin_voltage_mv = (float)calibrated_mv;
+        } else {
+            ESP_LOGW(TAG, "Fallo conversión calibrada ADC (%s); usando lineal",
+                     esp_err_to_name(cali_err));
+            pin_voltage_mv = ((float)raw_val * XGZP6847A_ADC_REF_MV) / XGZP6847A_ADC_MAX_RAW;
+        }
+    } else {
+        pin_voltage_mv = ((float)raw_val * XGZP6847A_ADC_REF_MV) / XGZP6847A_ADC_MAX_RAW;
+    }
 
     // Restar offset para obtener voltaje del sensor
     reading->voltage_mv = pin_voltage_mv - sensor->config.offset_mv;
@@ -150,6 +186,13 @@ esp_err_t xgzp6847a_deinit(xgzp6847a_t* sensor) {
     if (sensor == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+#if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
+    if (sensor->cali_enabled && sensor->cali_handle != NULL) {
+        adc_cali_delete_scheme_curve_fitting(sensor->cali_handle);
+        sensor->cali_handle = NULL;
+        sensor->cali_enabled = false;
+    }
+#endif
     if (sensor->adc_handle != NULL) {
         esp_err_t err = adc_oneshot_del_unit(sensor->adc_handle);
         sensor->adc_handle = NULL;

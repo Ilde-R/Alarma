@@ -18,6 +18,7 @@
 #define SENSOR_HYSTERESIS_PSI 0.05f
 #define SENSOR_JUMP_CONFIRMATIONS 2
 #define SENSOR_STOP_TIMEOUT_MS 2000
+#define SENSOR_MAX_CONSECUTIVE_READ_ERRS 5
 
 static const char *TAG = "SENSOR_LOGIC";
 
@@ -100,7 +101,9 @@ esp_err_t sensor_init(void) {
  * Protegido por Task Watchdog, usa mutex para estado compartido
  */
 static void sensor_task(void *pvParameters) {
+    (void)pvParameters;
     xgzp6847a_reading_t reading;
+    int consecutive_read_errors = 0;
 
     esp_task_wdt_add(NULL);
 
@@ -109,6 +112,11 @@ static void sensor_task(void *pvParameters) {
 
         esp_err_t read_err = xgzp6847a_read(&pressure_sensor, &reading);
         if (read_err == ESP_OK) {
+            if (consecutive_read_errors > 0) {
+                ESP_LOGI(TAG, "Lectura de sensor recuperada tras %d fallos consecutivos",
+                         consecutive_read_errors);
+                consecutive_read_errors = 0;
+            }
             float scale_snapshot = SENSOR_DEFAULT_SCALE;
             if (xSemaphoreTake(sensor_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
                 scale_snapshot = current_scale;
@@ -177,7 +185,13 @@ static void sensor_task(void *pvParameters) {
                 }
             }
         } else {
-            ESP_LOGE(TAG, "Failed to read sensor hardware: %s", esp_err_to_name(read_err));
+            consecutive_read_errors++;
+            ESP_LOGE(TAG, "Failed to read sensor hardware (%d): %s",
+                     consecutive_read_errors, esp_err_to_name(read_err));
+            if (consecutive_read_errors == SENSOR_MAX_CONSECUTIVE_READ_ERRS) {
+                ESP_LOGE(TAG, "Sensor sin respuesta tras %d intentos consecutivos; revisar cableado/ADC",
+                         consecutive_read_errors);
+            }
         }
 
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
@@ -256,6 +270,41 @@ esp_err_t sensor_stop(void) {
     }
 
     ESP_LOGI(TAG, "Sensor task stopped");
+    return ESP_OK;
+}
+
+/**
+ * @brief Libera todos los recursos del sensor (tarea, ADC, LED, GPIO y mutex)
+ * @return ESP_OK si éxito, ESP_ERR_INVALID_STATE si no inicializado
+ */
+esp_err_t sensor_deinit(void) {
+    if (!s_sensor_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (sensor_task_handle != NULL) {
+        sensor_stop();
+    }
+
+    gpio_set_level(SENSOR_OUTPUT_PIN, 0);
+    gpio_reset_pin(SENSOR_OUTPUT_PIN);
+    led_deinit();
+    xgzp6847a_deinit(&pressure_sensor);
+
+    if (sensor_mutex != NULL) {
+        vSemaphoreDelete(sensor_mutex);
+        sensor_mutex = NULL;
+    }
+
+    current_pressure = 0.0f;
+    last_valid_pressure = 0.0f;
+    has_valid_pressure = false;
+    suspicious_jump_counter = 0;
+    alert_active = false;
+    confirmation_counter = 0;
+    s_sensor_initialized = false;
+
+    ESP_LOGI(TAG, "Sensor desinicializado");
     return ESP_OK;
 }
 

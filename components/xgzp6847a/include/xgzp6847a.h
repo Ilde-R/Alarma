@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 
 typedef struct {
     float pressure_kpa;
@@ -22,6 +24,8 @@ typedef struct {
 
 typedef struct {
     adc_oneshot_unit_handle_t adc_handle;
+    adc_cali_handle_t cali_handle;
+    bool cali_enabled;
     xgzp6847a_config_t config;
 } xgzp6847a_t;
 

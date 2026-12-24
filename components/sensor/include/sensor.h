@@ -26,6 +26,7 @@
 esp_err_t sensor_init(void);
 esp_err_t sensor_start(void);
 esp_err_t sensor_stop(void);
+esp_err_t sensor_deinit(void);
 
 float sensor_get_pressure(void);
 float sensor_get_threshold(void);
