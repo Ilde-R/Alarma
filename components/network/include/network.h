@@ -34,6 +34,8 @@ bool network_is_connected(void);
 
 esp_err_t network_get_ip(char* ip_str, size_t max_len);
 
+esp_err_t network_get_rssi(int* rssi_out);
+
 esp_err_t network_copy_device_key(char* out, size_t max_len);
 
 const char* network_get_device_key(void);

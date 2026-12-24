@@ -15,6 +15,14 @@
 bool backend_protocol_send_pressure(backend_ws_t* ws, int64_t timestamp_ms);
 
 /**
+ * @brief Envía telemetría del dispositivo (firmwareVersion, wifiRssi, uptimeMs, freeHeap)
+ * @param ws Cliente WebSocket conectado
+ * @param uptime_ms Tiempo encendido en milisegundos
+ * @return true si enviado correctamente, false si error
+ */
+bool backend_protocol_send_device_info(backend_ws_t* ws, int64_t uptime_ms);
+
+/**
  * @brief Procesa mensaje recibido del servidor WebSocket
  * 
  * Eventos soportados:

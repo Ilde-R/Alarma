@@ -5,10 +5,16 @@
 #include <errno.h>
 #include <math.h>
 #include "esp_log.h"
+#include "esp_system.h"
+#include "network.h"
 #include "sensor.h"
 #include "backend_protocol.h"
 #include "backend_ws.h"
 #include "backend_config.h"
+
+#ifndef APP_FW_VERSION
+#define APP_FW_VERSION "1.1.0"
+#endif
 
 #define BACKEND_TAG "BACKEND_PROTOCOL"
 
@@ -243,6 +249,41 @@ bool backend_protocol_send_pressure(backend_ws_t* ws, int64_t timestamp_ms) {
     
     ESP_LOGD(BACKEND_TAG, "Enviando pressure_reading: %.2f psi", (double) psi);
     
+    return backend_ws_send_text(ws, payload);
+}
+
+/**
+ * @brief Envía telemetría del dispositivo por WebSocket
+ *
+ * Formato:
+ * {"event":"device_info","data":{"firmwareVersion":"X.Y.Z","wifiRssi":-62,"uptimeMs":123456,"freeHeap":185000}}
+ */
+bool backend_protocol_send_device_info(backend_ws_t* ws, int64_t uptime_ms) {
+    if (ws == NULL || !backend_ws_is_connected(ws)) {
+        return false;
+    }
+
+    int rssi = 0;
+    if (network_get_rssi(&rssi) != ESP_OK) {
+        rssi = 0;
+    }
+    uint32_t free_heap = esp_get_free_heap_size();
+
+    char payload[BACKEND_MSG_MAX];
+    int written = snprintf(payload, sizeof(payload),
+                           "{\"event\":\"device_info\",\"data\":"
+                           "{\"firmwareVersion\":\"%s\",\"wifiRssi\":%d,"
+                           "\"uptimeMs\":%lld,\"freeHeap\":%lu}}",
+                           APP_FW_VERSION, rssi, (long long)uptime_ms, (unsigned long)free_heap);
+
+    if (written < 0 || written >= (int)sizeof(payload)) {
+        ESP_LOGE(BACKEND_TAG, "Error formateando device_info (truncado)");
+        return false;
+    }
+
+    ESP_LOGI(BACKEND_TAG, "Enviando device_info: fw=%s rssi=%d dBm uptime=%lld ms heap=%lu B",
+             APP_FW_VERSION, rssi, (long long)uptime_ms, (unsigned long)free_heap);
+
     return backend_ws_send_text(ws, payload);
 }
 

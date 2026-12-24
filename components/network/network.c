@@ -389,6 +389,24 @@ esp_err_t network_get_ip(char* ip_str, size_t max_len) {
 }
 
 /**
+ * @brief Obtiene el RSSI actual de la conexión WiFi STA (en dBm)
+ * @param[out] rssi_out Puntero para recibir el valor RSSI (ej. -62)
+ * @return ESP_OK si éxito, ESP_ERR_INVALID_ARG si puntero nulo, error WiFi si no conectado
+ */
+esp_err_t network_get_rssi(int* rssi_out) {
+    if (rssi_out == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    wifi_ap_record_t ap_info = {0};
+    esp_err_t err = esp_wifi_sta_get_ap_info(&ap_info);
+    if (err != ESP_OK) {
+        return err;
+    }
+    *rssi_out = (int)ap_info.rssi;
+    return ESP_OK;
+}
+
+/**
  * @brief Copia el device key en un buffer del caller (thread-safe)
  * @param out Buffer de salida
  * @param max_len Tamaño del buffer

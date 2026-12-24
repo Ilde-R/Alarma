@@ -26,6 +26,7 @@
 #define BACKEND_STOP_TIMEOUT_MS 6000
 #define BACKEND_MIN_INTERVAL_MS 100U
 #define BACKEND_MAX_INTERVAL_MS 86400000U
+#define BACKEND_DEVICE_INFO_INTERVAL_MS 300000LL  // 5 minutos
 
 #ifndef BACKEND_HOST
 #define BACKEND_HOST "api-biogestion.nhowt.com"
@@ -81,7 +82,10 @@ static bool backend_update_config_locked(const backend_config_t* src) {
 static void backend_task(void* arg) {
     (void) arg;
     int64_t now = esp_timer_get_time() / 1000;
-    
+    int64_t last_device_info_ms = now;
+    bool send_initial_reading = false;
+    bool send_initial_device_info = false;
+
     if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
         s_last_reading_ms = now;
         xSemaphoreGive(s_backend_mutex);
@@ -165,6 +169,8 @@ static void backend_task(void* arg) {
             }
 
             ESP_LOGI(BACKEND_TAG, "WebSocket conectado exitosamente a NestJS");
+            send_initial_device_info = true;
+            send_initial_reading = true;
 
             if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
                 s_ws_reconnect_ms = WS_RECONNECT_INITIAL_MS;
@@ -243,10 +249,23 @@ static void backend_task(void* arg) {
             }
 
             now = esp_timer_get_time() / 1000;
+
+            // Enviar telemetría device_info al conectar y cada 5 minutos
+            if (send_initial_device_info || (now - last_device_info_ms >= BACKEND_DEVICE_INFO_INTERVAL_MS)) {
+                if (backend_protocol_send_device_info(&s_ws, now)) {
+                    send_initial_device_info = false;
+                    last_device_info_ms = now;
+                } else {
+                    ESP_LOGW(BACKEND_TAG, "Error enviando device_info por WS. Cerrando para reconectar...");
+                    backend_ws_close(&s_ws);
+                    continue;
+                }
+            }
+
             bool alert = sensor_get_alert();
 
-            bool should_send = false;
-            if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
+            bool should_send = send_initial_reading;
+            if (!should_send && xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
                 bool alert_changed = (alert != s_previous_alert);
                 should_send = (now - s_last_reading_ms >= (int64_t)s_config.interval_ms) || alert_changed;
                 xSemaphoreGive(s_backend_mutex);
@@ -254,6 +273,7 @@ static void backend_task(void* arg) {
 
             if (should_send) {
                 if (backend_protocol_send_pressure(&s_ws, now)) {
+                    send_initial_reading = false;
                     if (xSemaphoreTake(s_backend_mutex, pdMS_TO_TICKS(BACKEND_MUTEX_TIMEOUT_MS)) == pdTRUE) {
                         s_previous_alert = alert;
                         s_last_reading_ms = now;
