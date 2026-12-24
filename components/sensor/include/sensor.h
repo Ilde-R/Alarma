@@ -6,12 +6,13 @@
 
 #define SENSOR_OUTPUT_PIN   5
 
-#define SENSOR_OFFSET_MV 595.0f
-#define SENSOR_FULL_SCALE_MV 3000.0f
+// Sensor XGZP6847A 0-40 kPa (0.5V-4.5V a 5V) con divisor resistivo 10k/22k (factor 22/32 = 0.6875)
+#define SENSOR_OFFSET_MV 343.75f
+#define SENSOR_FULL_SCALE_MV 3093.75f
 #define SENSOR_MAX_KPA 40.0f
 
 #define KPA_TO_PSI 0.145038f
-#define SENSOR_DEFAULT_SCALE 0.8095f
+#define SENSOR_DEFAULT_SCALE 1.0f
 #define SENSOR_MAX_PSI 5.80f
 
 #define SENSOR_MIN_THRESHOLD_PSI 0.1f
