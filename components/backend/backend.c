@@ -28,7 +28,7 @@
 #define BACKEND_MAX_INTERVAL_MS 86400000U
 
 #ifndef BACKEND_HOST
-#define BACKEND_HOST "api.biogestion.nhowt.com"
+#define BACKEND_HOST "api-biogestion.nhowt.com"
 #endif
 
 #ifndef BACKEND_PORT

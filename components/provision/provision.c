@@ -439,8 +439,10 @@ static esp_err_t provision_start_with_mode(wifi_mode_t mode, const char* label) 
         return err;
     }
 
+    char ap_ssid[NETWORK_SSID_MAX_LEN] = NETWORK_AP_SSID;
+    network_get_ap_ssid(ap_ssid, sizeof(ap_ssid));
     ESP_LOGI(TAG, "Modo %s activo: WiFi '%s' (abierta) | IP 192.168.4.1 | Web/POST",
-             label, NETWORK_AP_SSID);
+             label, ap_ssid);
     return ESP_OK;
 }
 

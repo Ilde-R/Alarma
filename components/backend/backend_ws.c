@@ -14,6 +14,10 @@
 #define BACKEND_USE_TLS 0
 #endif
 
+#ifndef APP_FW_VERSION
+#define APP_FW_VERSION "1.1.0"
+#endif
+
 #if BACKEND_USE_TLS
 #include "esp_transport_ssl.h"
 #endif
@@ -286,7 +290,7 @@ esp_err_t backend_ws_connect(backend_ws_t* client, const char* host, int port, c
         return ESP_FAIL;
     }
     esp_transport_ws_set_headers(client->ws, headers);
-    esp_transport_ws_set_user_agent(client->ws, "Alarma/1.0.0");
+    esp_transport_ws_set_user_agent(client->ws, "Alarma/" APP_FW_VERSION);
 
     // Conectar y verificar status HTTP del handshake ANTES de cerrar el transporte
     // (esp_transport_connect retorna -1 cuando el servidor rechaza con HTTP 401/403)

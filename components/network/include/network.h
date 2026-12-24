@@ -52,6 +52,8 @@ esp_err_t network_ap_start(wifi_mode_t mode);
 
 esp_err_t network_ap_stop(void);
 
+esp_err_t network_get_ap_ssid(char* out, size_t max_len);
+
 esp_err_t network_set_rescue_callback(network_rescue_cb_t cb);
 
 esp_err_t network_set_recovered_callback(network_recovered_cb_t cb);
